@@ -40,6 +40,10 @@ import {
 import type { Store } from './store'
 import type { StatusWatcher } from './status'
 import type { Emitter } from './bus'
+import { SubagentWatcher, subagentsDir } from './subagents'
+
+/** La vista da por parado a un agente en segundo plano tras 60 s sin noticias. */
+const LATIDO_SUBAGENTES_MS = 30_000
 
 /**
  * Lo que la sesión necesita del `query()` del SDK. Se inyecta para poder
@@ -130,6 +134,13 @@ export class ChatSession {
   /** buffer de mensajes de subagentes: se agrupan cada ~150ms */
   private subagentBuf = new Map<string, ChatMessage[]>()
   private subagentTimer: NodeJS.Timeout | null = null
+  /** uuid ya entregados: un subagente puede llegar por el stream y por disco */
+  private subagentVistos = new Set<string>()
+  private subagentWatcher: SubagentWatcher | null = null
+  /** tool_use de los subagentes en marcha en este proceso */
+  private subagentVivos = new Set<string>()
+  private subagentAcabados = new Set<string>()
+  private subagentLatido: NodeJS.Timeout | null = null
   /** slash commands de la sesión (se cargan tras el init) */
   commands: SlashCommandInfo[] = []
   /** modelos disponibles (se cargan tras el init) */
@@ -220,6 +231,79 @@ export class ChatSession {
   /** Publica el plan de tareas al renderer (widgets Tareas y Actividad) */
   private emitTasks(): void {
     this.send('chat:todos', { tabId: this.tab.id, todos: this.tasks.list() })
+  }
+
+  private agregarSubagente(
+    parentId: string,
+    uuid: string,
+    message: unknown,
+    timestamp?: string
+  ): void {
+    if (this.closed || this.subagentVistos.has(uuid)) return
+    const chat = toChatMessage(uuid, message, timestamp)
+    if (!chat) return
+    this.subagentVistos.add(uuid)
+    const arr = this.subagentBuf.get(parentId) ?? []
+    arr.push(chat)
+    this.subagentBuf.set(parentId, arr)
+    this.programarSubagentes()
+  }
+
+  private programarSubagentes(): void {
+    if (!this.subagentTimer) {
+      this.subagentTimer = setTimeout(() => this.flushSubagents(), 150)
+    }
+  }
+
+  /** Un lote sin mensajes mantiene «en ejecución» a un agente que tarda en hablar. */
+  private latirSubagentes(): void {
+    for (const id of this.subagentVivos) {
+      if (!this.subagentBuf.has(id)) this.subagentBuf.set(id, [])
+    }
+    if (this.subagentVivos.size > 0) this.programarSubagentes()
+  }
+
+  private subagenteEnMarcha(toolUseId: string): void {
+    if (this.closed) return
+    this.subagentVivos.add(toolUseId)
+    this.subagentLatido ??= setInterval(() => this.latirSubagentes(), LATIDO_SUBAGENTES_MS)
+    this.latirSubagentes()
+  }
+
+  private subagenteTerminado(toolUseId: string, status?: string): void {
+    this.subagentVivos.delete(toolUseId)
+    if (this.subagentVivos.size === 0) this.pararLatido()
+    if (this.subagentAcabados.has(toolUseId)) return
+    this.subagentAcabados.add(toolUseId)
+    this.send('chat:agent-done', { tabId: this.tab.id, toolUseId, status })
+  }
+
+  private pararLatido(): void {
+    if (this.subagentLatido) clearInterval(this.subagentLatido)
+    this.subagentLatido = null
+  }
+
+  private vigilarSubagentes(omitirExistentes: boolean): void {
+    this.subagentWatcher?.cerrar()
+    this.subagentWatcher = null
+    if (this.closed || !this.tab.claudeSessionId) return
+    this.subagentWatcher = new SubagentWatcher(
+      subagentsDir(this.tab.cwd, this.tab.claudeSessionId),
+      {
+        mensajes: (id, entradas) => {
+          for (const e of entradas) this.agregarSubagente(id, e.uuid, e.message, e.timestamp)
+        },
+        terminado: (id) => this.subagenteTerminado(id, 'completed')
+      }
+    )
+    this.subagentWatcher.iniciar(omitirExistentes)
+  }
+
+  private soltarSubagentes(): void {
+    this.subagentWatcher?.cerrar()
+    this.subagentWatcher = null
+    this.subagentVivos.clear()
+    this.pararLatido()
   }
 
   private flushSubagents(): void {
@@ -374,6 +458,7 @@ export class ChatSession {
     // modelos sale vacío hasta que el usuario envía algo.
     void this.loadCommands()
     void this.loadModels()
+    this.vigilarSubagentes(true)
   }
 
   private async run(): Promise<void> {
@@ -383,15 +468,12 @@ export class ChatSession {
         // Mensajes de subagentes: se capturan aparte para el visor por tool_use
         if ('parent_tool_use_id' in msg && msg.parent_tool_use_id) {
           if (msg.type === 'assistant') {
-            const chat = toChatMessage(msg.uuid, msg.message, sdkTimestamp(msg))
-            if (chat) {
-              const arr = this.subagentBuf.get(msg.parent_tool_use_id) ?? []
-              arr.push(chat)
-              this.subagentBuf.set(msg.parent_tool_use_id, arr)
-              if (!this.subagentTimer) {
-                this.subagentTimer = setTimeout(() => this.flushSubagents(), 150)
-              }
-            }
+            this.agregarSubagente(
+              msg.parent_tool_use_id,
+              msg.uuid,
+              msg.message,
+              sdkTimestamp(msg)
+            )
           }
           continue
         }
@@ -489,7 +571,7 @@ export class ChatSession {
                 const toolUseId = block.text.match(/<tool-use-id>([^<]+)<\/tool-use-id>/)?.[1]
                 const status = block.text.match(/<status>([^<]+)<\/status>/)?.[1]
                 if (toolUseId) {
-                  this.send('chat:agent-done', { tabId: this.tab.id, toolUseId, status })
+                  this.subagenteTerminado(toolUseId, status)
                 }
               }
               if (block?.type === 'tool_result') {
@@ -542,6 +624,17 @@ export class ChatSession {
             r.error_status ?? null,
             r.error?.message ?? `Reintento ${r.attempt ?? 1} tras error de API`
           )
+        } else if (msg.type === 'system' && msg.subtype === 'task_started') {
+          // Un Bash también es una tarea: solo interesan los agentes del hilo.
+          const t = msg as unknown as { task_type?: string; tool_use_id?: string; spawn_depth?: number }
+          if (t.task_type === 'local_agent' && t.tool_use_id && (t.spawn_depth ?? 1) <= 1) {
+            this.subagenteEnMarcha(t.tool_use_id)
+          }
+        } else if (msg.type === 'system' && msg.subtype === 'task_notification') {
+          const t = msg as unknown as { tool_use_id?: string; status?: string }
+          if (t.tool_use_id && this.subagentVivos.has(t.tool_use_id)) {
+            this.subagenteTerminado(t.tool_use_id, t.status)
+          }
         } else if (msg.type === 'system' && msg.subtype === 'init') {
           this.updateSession((msg as { session_id?: string }).session_id)
           const initModel = (msg as { model?: string }).model
@@ -695,6 +788,8 @@ export class ChatSession {
         this.send('chat:error', { tabId: this.tab.id, message: friendlyError(err) })
         this.status('exited')
       }
+    } finally {
+      this.soltarSubagentes()
     }
   }
 
@@ -703,6 +798,7 @@ export class ChatSession {
       this.tab.claudeSessionId = sessionId
       this.store.updateTab(this.tab.id, { claudeSessionId: sessionId })
       this.send('tab:session', { tabId: this.tab.id, sessionId })
+      this.vigilarSubagentes(false)
     }
   }
 
@@ -953,6 +1049,7 @@ export class ChatSession {
 
   stop(): void {
     this.closed = true
+    this.soltarSubagentes()
     // timers de batching: sin esto quedaban callbacks apuntando a una pestaña
     // ya cerrada (hasta 150 ms) y podían intentar enviar a una ventana muerta
     if (this.deltaTimer) clearTimeout(this.deltaTimer)

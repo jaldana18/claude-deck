@@ -17,6 +17,7 @@ import type {
 import { subscribeChat } from '../chatBus'
 import { WidgetDock } from './WidgetDock'
 import { isImagePath, relativeToCwd } from '../../../shared/paths'
+import { fusionarSubagente } from '../../../shared/subagentes'
 import { appendDelta, type StreamChunk } from '../../../shared/streamBuffer'
 import { formatFullTime, formatMessageTime, runDuration } from '../../../shared/messageTime'
 import {
@@ -865,6 +866,32 @@ export function ChatView(p: Props): React.JSX.Element {
     const h = await window.deck.chatHistory(tabId)
     setMessages(h)
     setHistoryLoaded(true)
+    const guardados = await window.deck.chatSubagentHistory(tabId)
+    if (guardados.length === 0) return
+    setSubagents((s) => {
+      // El tope de agentes descarta por el principio: los que solo están en
+      // memoria son los más recientes y van detrás.
+      const todos: Record<string, ChatMessage[]> = {}
+      for (const g of guardados) todos[g.parentId] = fusionarSubagente(s[g.parentId] ?? [], g.messages)
+      for (const [id, ms] of Object.entries(s)) todos[id] ??= ms
+      return Object.fromEntries(Object.entries(todos).slice(-MAX_SUBAGENTS))
+    })
+    // La hora es la del último mensaje, no la de ahora: así un agente antiguo no
+    // reaparece «en ejecución» y conserva su duración.
+    const ultima = (g: (typeof guardados)[number]): number =>
+      Date.parse(g.messages.at(-1)?.timestamp ?? '') || 0
+    setAgentActivity((a) => {
+      const next = { ...a }
+      for (const g of guardados) next[g.parentId] = Math.max(next[g.parentId] ?? 0, ultima(g))
+      return next
+    })
+    setDoneAgents((d) => {
+      const next = { ...d }
+      for (const g of guardados) {
+        if (g.terminado && ultima(g)) next[g.parentId] ??= ultima(g)
+      }
+      return next
+    })
   }, [tabId])
 
   useEffect(() => {
@@ -1029,7 +1056,7 @@ export function ChatView(p: Props): React.JSX.Element {
         setSubagents((s) => {
           const next = { ...s }
           for (const b of batches) {
-            next[b.parentId] = [...(next[b.parentId] ?? []), ...b.messages].slice(-150)
+            next[b.parentId] = fusionarSubagente(next[b.parentId] ?? [], b.messages)
           }
           // conservar solo los últimos N agentes: sus transcripts son pesados
           const keys = Object.keys(next)
