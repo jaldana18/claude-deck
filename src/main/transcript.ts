@@ -2,6 +2,8 @@ import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk'
 import type { ChatMessage } from '../shared/types'
 import { toChatMessage } from './chatSession'
 import { recortarParaVista } from '../shared/recorte'
+import { MAX_MENSAJES_SUBAGENTE, type HistorialSubagente } from '../shared/subagentes'
+import { leerSubagentesGuardados, subagentsDir } from './subagents'
 
 /**
  * Historial de una sesión para repintar el chat al reabrir la pestaña.
@@ -75,6 +77,22 @@ export async function loadChatHistory(
     console.error('loadChatHistory:', err)
     return []
   }
+}
+
+/** Actividad de los subagentes de una sesión, para el visor al retomarla. */
+export async function loadSubagentHistory(
+  sessionId: string,
+  cwd: string
+): Promise<HistorialSubagente[]> {
+  const guardados = await leerSubagentesGuardados(subagentsDir(cwd, sessionId))
+  return guardados.map(({ toolUseId, terminado, entradas }) => ({
+    parentId: toolUseId,
+    terminado,
+    messages: entradas
+      .map((e) => toChatMessage(e.uuid, e.message, e.timestamp))
+      .filter((m): m is ChatMessage => m !== null)
+      .slice(-MAX_MENSAJES_SUBAGENTE)
+  }))
 }
 
 /**

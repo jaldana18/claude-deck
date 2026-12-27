@@ -45,6 +45,7 @@ import type {
   TodoItem,
   ValidationResult
 } from '../shared/types'
+import type { HistorialSubagente } from '../shared/subagentes'
 
 function on<T>(channel: string, cb: (payload: T) => void): () => void {
   const listener = (_e: unknown, payload: T): void => cb(payload)
@@ -255,6 +256,8 @@ const api = {
     ipcRenderer.invoke('chat:setPermissionMode', { tabId, mode }),
   chatHistory: (tabId: string): Promise<ChatMessage[]> =>
     ipcRenderer.invoke('chat:history', tabId),
+  chatSubagentHistory: (tabId: string): Promise<HistorialSubagente[]> =>
+    ipcRenderer.invoke('chat:subagentHistory', tabId),
   chatRewindFiles: (tabId: string, userMessageId: string, dryRun: boolean): Promise<RewindResult> =>
     ipcRenderer.invoke('chat:rewindFiles', { tabId, userMessageId, dryRun }),
   listProjectFiles: (cwd: string, query: string): Promise<string[]> =>

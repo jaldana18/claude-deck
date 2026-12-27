@@ -54,7 +54,7 @@ import {
   listTeams
 } from './mcpBoard'
 import { ChatSessionManager } from './chatSession'
-import { loadChatHistory } from './transcript'
+import { loadChatHistory, loadSubagentHistory } from './transcript'
 import { listProjectFiles } from './projectFiles'
 import { Updater, type UpdateInfo } from './updater'
 import { StatusWatcher } from './status'
@@ -907,6 +907,12 @@ manejar('chat:history', async (tabId: string) => {
   const tab = store.tabs.find((t) => t.id === tabId)
   if (!tab?.claudeSessionId) return []
   return loadChatHistory(tab.claudeSessionId, tab.cwd)
+})
+
+ipcMain.handle('chat:subagentHistory', async (_e, tabId: string) => {
+  const tab = store.tabs.find((t) => t.id === tabId)
+  if (!tab?.claudeSessionId) return []
+  return loadSubagentHistory(tab.claudeSessionId, tab.cwd)
 })
 
 ipcMain.handle('config:globalAgents', () => listGlobalAgents())
