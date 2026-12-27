@@ -1106,7 +1106,14 @@ if (!gotLock) {
     updater.startAutoCheck()
     statusWatcher.startAutoCheck()
     // Resurrección: relanzar cada pestaña guardada (chat con resume, terminal con --resume)
-    for (const tab of store.tabs) startTab(tab)
+    // Una pestaña que falle al arrancar no puede dejar sin proceso a las siguientes.
+    for (const tab of store.tabs) {
+      try {
+        startTab(tab)
+      } catch (err) {
+        console.error(`No se pudo relanzar la pestaña ${tab.title}:`, err)
+      }
+    }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow()
     })

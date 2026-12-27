@@ -274,7 +274,11 @@ export class ChatSession {
       // Respaldo ante sobrecarga del principal. El SDK reintenta el modelo
       // principal al inicio de cada turno, así que una caída pasajera no deja
       // la sesión degradada para siempre.
-      ...(this.tab.fallbackModel ? { fallbackModel: this.tab.fallbackModel } : {}),
+      // El SDK lanza de forma síncrona si el respaldo coincide con el principal,
+      // y esa excepción tumbaba la resurrección del resto de pestañas.
+      ...(this.tab.fallbackModel && this.tab.fallbackModel !== this.tab.model
+        ? { fallbackModel: this.tab.fallbackModel }
+        : {}),
       ...(lp.effort ? { effort: lp.effort } : {}),
       // display 'summarized': sin él los modelos recientes devuelven los bloques
       // thinking vacíos. Sin config de thinking va como flag suelto para no
@@ -367,7 +371,14 @@ export class ChatSession {
       }
     }
 
-    this.q = this.queryFn({ prompt: this.input(), options })
+    try {
+      this.q = this.queryFn({ prompt: this.input(), options })
+    } catch (err) {
+      this.q = null
+      this.send('chat:error', { tabId: this.tab.id, message: friendlyError(err) })
+      this.status('exited')
+      return
+    }
     void this.run()
     // En streaming input el `init` no llega hasta el primer turno, pero el
     // handshake inicial ya trae modelos y comandos: sin esto, el selector de
@@ -687,11 +698,24 @@ export class ChatSession {
           else this.status('idle')
         }
       }
+      // El CLI salió sin error y sin que la pestaña lo pidiera: lo que se
+      // escriba después iría a una cola que ya nadie lee.
+      if (!this.closed) {
+        this.q = null
+        this.turnoEnCurso = false
+        this.send('chat:error', {
+          tabId: this.tab.id,
+          message: 'El proceso de Claude terminó. Relanza la pestaña para continuar.'
+        })
+        this.status('exited')
+      }
     } catch (err) {
       if (!this.closed) {
         // que un fallo no deje el indicador de compactación encendido para siempre
         this.compacting = false
         this.endCompactUi()
+        this.q = null
+        this.turnoEnCurso = false
         this.send('chat:error', { tabId: this.tab.id, message: friendlyError(err) })
         this.status('exited')
       }
@@ -795,6 +819,14 @@ export class ChatSession {
     attachments?: ChatAttachment[],
     origen: 'usuario' | 'sistema' = 'sistema'
   ): void {
+    if (!this.q) {
+      this.send('chat:error', {
+        tabId: this.tab.id,
+        message: 'La sesión de Claude no está activa: el mensaje no se envió. Relanza la pestaña.'
+      })
+      this.status('exited')
+      return
+    }
     const content =
       attachments && attachments.length > 0
         ? [
@@ -1028,7 +1060,17 @@ export class ChatSessionManager {
 
   send(tabId: string, text: string, attachments?: ChatAttachment[]): void {
     const session = this.sessions.get(tabId)
-    if (!session) return
+    if (!session) {
+      try {
+        this.bus.send('chat:error', {
+          tabId,
+          message: 'La pestaña no tiene sesión de Claude: el mensaje no se envió. Relanza la pestaña.'
+        })
+      } catch {
+        /* ventana cerrándose */
+      }
+      return
+    }
     // mensaje real del usuario: resetea los contadores de automatismos, que
     // solo acotan cadenas SIN intervención humana
     session.autoContinues = 0

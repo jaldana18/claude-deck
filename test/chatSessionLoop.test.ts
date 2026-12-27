@@ -347,3 +347,47 @@ describe('bucle del SDK', () => {
     sesion.stop()
   })
 })
+
+describe('sesión que no arranca o muere', () => {
+  function conBus(): { eventos: [string, unknown][]; bus: Emitter } {
+    const eventos: [string, unknown][] = []
+    return { eventos, bus: { send: (c, p) => (eventos.push([c, p]), 1) } }
+  }
+
+  it('no pasa un respaldo igual al modelo principal: el SDK lanzaría', () => {
+    const { bus } = conBus()
+    let opciones: Options | null = null
+    const tab = { ...pestana(), model: 'opus', fallbackModel: 'opus' } as TabState
+    const sesion = new ChatSession(tab, storeFalso, bus, undefined, (args) => {
+      opciones = args.options ?? null
+      return sdkFalso().q
+    })
+    sesion.start()
+    expect(opciones!.fallbackModel).toBeUndefined()
+    sesion.stop()
+  })
+
+  it('si query() lanza, avisa del error y no se traga los mensajes', () => {
+    const { bus, eventos } = conBus()
+    const sesion = new ChatSession(pestana(), storeFalso, bus, undefined, () => {
+      throw new Error('opción inválida')
+    })
+    expect(() => sesion.start()).not.toThrow()
+    expect(eventos.some(([c]) => c === 'chat:error')).toBe(true)
+
+    eventos.length = 0
+    sesion.sendUserText('hola', undefined, 'usuario')
+    expect(eventos.some(([c]) => c === 'chat:error')).toBe(true)
+    expect(eventos.some(([c]) => c === 'chat:message')).toBe(false)
+    expect(sesion.snapshot().busy).toBe(false)
+  })
+
+  it('si el CLI termina por su cuenta, avisa en vez de quedarse pensando', async () => {
+    const { sesion, sdk, eventos } = montar()
+    sesion.sendUserText('hola', undefined, 'usuario')
+    sdk.cerrar()
+    await ceder()
+    expect(eventos.some(([c]) => c === 'chat:error')).toBe(true)
+    expect(sesion.snapshot().busy).toBe(false)
+  })
+})
